@@ -1,0 +1,36 @@
+From c565ad359c636da2745dbc7c214f3339cf755bb3 Mon Sep 17 00:00:00 2001
+From: Georgi Valkov <gvalkov@gmail.com>
+Date: Wed, 30 Dec 2026 13:10:32 +0200
+Subject: [PATCH net-next 1/2] net: usb: ipheth: stop the RX URB when the
+ interface is closed
+
+ipheth_open() submits the RX URB and the completion handler keeps
+resubmitting it, but ipheth_close() never stops it, so reception
+continues while the interface is down.
+
+The URB is also only killed after unregister_netdev() in
+ipheth_disconnect(). This must be fixed before the driver can use
+per-CPU statistics, which the core frees during unregistration, as a
+late completion would then access freed memory.
+
+Kill the RX URB in ipheth_close().
+
+The problem was found by code review with an AI assistant (Claude),
+which also wrote the change and this changelog.
+
+Signed-off-by: Georgi Valkov <gvalkov@gmail.com>
+---
+ drivers/net/usb/ipheth.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/drivers/net/usb/ipheth.c
++++ b/drivers/net/usb/ipheth.c
+@@ -508,6 +508,8 @@ static int ipheth_close(struct net_devic
+ 	 * it, so that such a schedule_delayed_work() is a no-op.
+ 	 */
+ 	disable_delayed_work_sync(&dev->carrier_work);
++	/* The RX URB resubmits itself, stop it here */
++	usb_kill_urb(dev->rx_urb);
+ 	return 0;
+ }
+ 
