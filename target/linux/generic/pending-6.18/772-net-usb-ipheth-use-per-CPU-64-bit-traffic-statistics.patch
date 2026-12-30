@@ -1,0 +1,85 @@
+From 01108ed8ba42363928b14a44899c4d9b0b3580cb Mon Sep 17 00:00:00 2001
+From: Georgi Valkov <gvalkov@gmail.com>
+Date: Wed, 30 Dec 2026 13:10:32 +0200
+Subject: [PATCH net-next 2/2] net: usb: ipheth: use per-CPU 64-bit traffic
+ statistics
+
+The driver counts traffic in dev->stats, whose fields are unsigned long.
+On 32-bit systems the byte counters therefore wrap at 4 GiB.
+
+Use the per-CPU tstats provided by the core, which holds 64-bit
+counters. Setting pcpu_stat_type makes the core allocate, aggregate and
+free them. Use the irqsave variants of the update helpers, as the RX
+completion handler can run in hard interrupt context with some host
+controllers.
+
+Error and drop counters stay in dev->stats.
+
+This change and changelog were written by an AI assistant (Claude).
+
+Signed-off-by: Georgi Valkov <gvalkov@gmail.com>
+---
+ drivers/net/usb/ipheth.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+--- a/drivers/net/usb/ipheth.c
++++ b/drivers/net/usb/ipheth.c
+@@ -181,7 +181,9 @@ static void ipheth_kill_urbs(struct iphe
+ 
+ static int ipheth_consume_skb(char *buf, int len, struct ipheth_device *dev)
+ {
++	struct pcpu_sw_netstats *tstats;
+ 	struct sk_buff *skb;
++	unsigned long flags;
+ 
+ 	skb = dev_alloc_skb(len);
+ 	if (!skb) {
+@@ -193,8 +195,13 @@ static int ipheth_consume_skb(char *buf,
+ 	skb->dev = dev->net;
+ 	skb->protocol = eth_type_trans(skb, dev->net);
+ 
+-	dev->net->stats.rx_packets++;
+-	dev->net->stats.rx_bytes += len;
++	tstats = get_cpu_ptr(dev->net->tstats);
++	flags = u64_stats_update_begin_irqsave(&tstats->syncp);
++	u64_stats_inc(&tstats->rx_packets);
++	u64_stats_add(&tstats->rx_bytes, len);
++	u64_stats_update_end_irqrestore(&tstats->syncp, flags);
++	put_cpu_ptr(dev->net->tstats);
++
+ 	netif_rx(skb);
+ 
+ 	return 0;
+@@ -517,6 +524,8 @@ static netdev_tx_t ipheth_tx(struct sk_b
+ {
+ 	struct ipheth_device *dev = netdev_priv(net);
+ 	struct usb_device *udev = dev->udev;
++	struct pcpu_sw_netstats *tstats;
++	unsigned long flags;
+ 	int retval;
+ 
+ 	/* Paranoid */
+@@ -545,8 +554,13 @@ static netdev_tx_t ipheth_tx(struct sk_b
+ 		dev_kfree_skb_any(skb);
+ 		netif_wake_queue(net);
+ 	} else {
+-		dev->net->stats.tx_packets++;
+-		dev->net->stats.tx_bytes += skb->len;
++		tstats = get_cpu_ptr(net->tstats);
++		flags = u64_stats_update_begin_irqsave(&tstats->syncp);
++		u64_stats_inc(&tstats->tx_packets);
++		u64_stats_add(&tstats->tx_bytes, skb->len);
++		u64_stats_update_end_irqrestore(&tstats->syncp, flags);
++		put_cpu_ptr(net->tstats);
++
+ 		dev_consume_skb_any(skb);
+ 	}
+ 
+@@ -595,6 +609,7 @@ static int ipheth_probe(struct usb_inter
+ 		return -ENOMEM;
+ 
+ 	netdev->netdev_ops = &ipheth_netdev_ops;
++	netdev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 	netdev->watchdog_timeo = IPHETH_TX_TIMEOUT;
+ 	strscpy(netdev->name, "eth%d", sizeof(netdev->name));
+ 
